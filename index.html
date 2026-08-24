@@ -1,0 +1,499 @@
+<script>
+    // FIREBASE KONFIGURACIJA
+    const firebaseConfig = {
+        apiKey: "AIzaSyBCuTLMObFP9NHyCoKoKM7H_98iNbW3nOw",
+        authDomain: "agavainternaapp.firebaseapp.com",
+        databaseURL: "https://agavainternaapp-default-rtdb.europe-west1.firebasedatabase.app",
+        projectId: "agavainternaapp",
+        storageBucket: "agavainternaapp.firebasestorage.app",
+        messagingSenderId: "950192042109",
+        appId: "1:950192042109:web:0d75e01fca1aca1c234114"
+    };
+
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
+
+    var TACAN_KORISNIK = "agavainternaapp";
+    var TACNA_LOZINKA = "agavainternapp1990";
+
+    var trenutnoVozilo = "";
+    var trenutniGrad = "";
+
+    var podrazumevaniGradovi = ["Niš", "Beograd", "Prokuplje", "Pirot", "Bela Palanka", "Vlasotince", "Leskovac", "Vranje", "Kraljevo"];
+    var podrazumevanaVozila = ["Mercedes Sprinter", "Fiat Ducato", "Iveco Daily", "VW Sharan", "Citroen Jumper"];
+
+    // Pamćenje tačnog trenutka pokretanja da ne bi iskakale notifikacije za stare podatke
+    var vremePokretanjaApp = Date.now();
+
+    window.onload = function() { proveriPrijavu(); };
+
+    function prijaviSe() {
+        var k = document.getElementById("loginKorisnik").value.trim();
+        var l = document.getElementById("loginLozinka").value.trim();
+
+        if (k === TACAN_KORISNIK && l === TACNA_LOZINKA) {
+            localStorage.setItem("prijavljen_korisnik", "da");
+            pokreniAplikaciju();
+        } else {
+            document.getElementById("greskaPoruka").style.display = "block";
+        }
+    }
+
+    function proveriPrijavu() {
+        if (localStorage.getItem("prijavljen_korisnik") === "da") {
+            pokreniAplikaciju();
+        } else {
+            document.getElementById("loginEkran").style.display = "flex";
+            document.getElementById("glavnaAplikacija").style.display = "none";
+        }
+    }
+
+    function pokreniAplikaciju() {
+        document.getElementById("loginEkran").style.display = "none";
+        document.getElementById("glavnaAplikacija").style.display = "block";
+        
+        proveriDozvoluNotifikacija();
+        slusajFirebaseSinhronizaciju();
+        pokreniProveruNotifikacija();
+    }
+
+    function proveriDozvoluNotifikacija() {
+        if ("Notification" in window) {
+            if (Notification.permission !== "granted") {
+                document.getElementById("notifBar").style.display = "flex";
+            } else {
+                document.getElementById("notifBar").style.display = "none";
+            }
+        }
+    }
+
+    function zatraziDozvoluZaNotifikacije() {
+        if ("Notification" in window) {
+            Notification.requestPermission().then(permission => {
+                if (permission === "granted") {
+                    document.getElementById("notifBar").style.display = "none";
+                    posaljiPushSvimKorisnicima("🔔 Notifikacije aktivirane!", "Sistem je spreman za prijem obaveštenja.");
+                } else {
+                    alert("Notifikacije su onemogućene u podešavanjima vašeg pregledača.");
+                }
+            });
+        }
+    }
+
+    function odjaviSe() {
+        localStorage.removeItem("prijavljen_korisnik");
+        location.reload();
+    }
+
+    // FIREBASE SINHRONIZACIJA U REALNOM VREMENU
+    function slusajFirebaseSinhronizaciju() {
+        // Gradovi
+        db.ref("gradovi").on("value", snapshot => {
+            var data = snapshot.val();
+            if (!data) db.ref("gradovi").set(podrazumevaniGradovi);
+            else popuniGradoveUI(data);
+        });
+
+        // Vozila
+        db.ref("vozila").on("value", snapshot => {
+            var data = snapshot.val();
+            if (!data) db.ref("vozila").set(podrazumevanaVozila);
+            else popuniVozilaUI(data);
+        });
+
+        // Razvoz (Zahtevi za robu)
+        db.ref("zahtevi_roba").on("value", snapshot => {
+            var data = snapshot.val() || {};
+            var lista = Object.keys(data).map(k => ({ id: k, ...data[k] })).reverse();
+            prikaziZahteveRobeUI(lista);
+        });
+
+        db.ref("zahtevi_roba").limitToLast(1).on("child_added", snapshot => {
+            var val = snapshot.val();
+            if (val && val.vremeZahteva && val.vremeZahteva > vremePokretanjaApp) {
+                posaljiPushSvimKorisnicima("📦 Novi zahtev za robu!", val.radnik + " traži odvajanje robe.");
+            }
+        });
+
+        // Zadaci
+        db.ref("zadaci").on("value", snapshot => {
+            var data = snapshot.val() || {};
+            var lista = Object.keys(data).map(k => ({ id: k, ...data[k] })).reverse();
+            prikaziZadatkeUI(lista);
+        });
+
+        db.ref("zadaci").limitToLast(1).on("child_added", snapshot => {
+            var val = snapshot.val();
+            if (val && val.vremeId && val.vremeId > vremePokretanjaApp) {
+                posaljiPushSvimKorisnicima("📢 Novi zadatak: " + val.radnik, val.tekst);
+            }
+        });
+
+        // Cveće
+        db.ref("porudzbine_cvece").on("value", snapshot => {
+            var data = snapshot.val() || {};
+            var lista = Object.keys(data).map(k => ({ id: k, ...data[k] })).reverse();
+            prikaziCveceUI(lista);
+        });
+    }
+
+    // UNIVERZALNA FUNKCIJA ZA NOTIFIKACIJE SA FALLBACK-OM
+    function posaljiPushSvimKorisnicima(naslov, poruka) {
+        if ("Notification" in window && Notification.permission === "granted") {
+            try {
+                var n = new Notification(naslov, {
+                    body: poruka,
+                    icon: "https://cdn-icons-png.flaticon.com/512/3712/3712200.png"
+                });
+            } catch (e) {
+                if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+                    navigator.serviceWorker.ready.then(function(reg) {
+                        reg.showNotification(naslov, {
+                            body: poruka,
+                            icon: "https://cdn-icons-png.flaticon.com/512/3712/3712200.png"
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    // POPUNJAVANJE SELEKTA
+    function popuniGradoveUI(gradovi) {
+        var selectGrad = document.getElementById("izborGrada");
+        selectGrad.innerHTML = '<option value="">-- Izaberi grad --</option>';
+        gradovi.forEach(g => { selectGrad.innerHTML += `<option value="${g}">${g}</option>`; });
+    }
+
+    function popuniVozilaUI(vozila) {
+        var selectVozilo = document.getElementById("vozni-park");
+        var vezaVozilo = document.getElementById("vezaVozilo");
+        selectVozilo.innerHTML = '<option value="">— Izaberi vozilo —</option>';
+        vezaVozilo.innerHTML = '<option value="Opšti zadatak">Opšti zadatak</option>';
+
+        vozila.forEach(v => {
+            selectVozilo.innerHTML += `<option value="${v}">${v}</option>`;
+            vezaVozilo.innerHTML += `<option value="${v}">${v}</option>`;
+        });
+    }
+
+    function dodajNoviGrad() {
+        var novi = document.getElementById("noviGradNaziv").value.trim();
+        if (!novi) return;
+        db.ref("gradovi").once("value", snapshot => {
+            var gradovi = snapshot.val() || podrazumevaniGradovi;
+            if (!gradovi.includes(novi)) {
+                gradovi.push(novi);
+                db.ref("gradovi").set(gradovi);
+            }
+        });
+        document.getElementById("noviGradNaziv").value = "";
+    }
+
+    function dodajNovoVozilo() {
+        var novo = document.getElementById("novoVoziloNaziv").value.trim();
+        if (!novo) return;
+        db.ref("vozila").once("value", snapshot => {
+            var vozila = snapshot.val() || podrazumevanaVozila;
+            if (!vozila.includes(novo)) {
+                vozila.push(novo);
+                db.ref("vozila").set(vozila);
+            }
+        });
+        document.getElementById("novoVoziloNaziv").value = "";
+    }
+
+    // KLIJENTI
+    function otvoriKlijente() {
+        var grad = document.getElementById("izborGrada").value;
+        if (!grad) { alert("Izaberite grad."); return; }
+        trenutniGrad = grad;
+        prikaziDeo("deoKlijenti");
+        document.getElementById("naslovGrada").innerText = "Klijenti - " + grad;
+        ucitajKlijenteZaGrad(grad);
+    }
+
+    function dodajKlijenta() {
+        var ime = document.getElementById("ime").value;
+        var telefon = document.getElementById("telefon").value;
+        var firma = document.getElementById("firma").value;
+        var adresa = document.getElementById("adresa").value;
+
+        if (!ime || !adresa) { alert("Ime i adresa su obavezni!"); return; }
+
+        db.ref("klijenti/" + trenutniGrad).push().set({
+            ime: ime, firma: firma, telefon: telefon, adresa: adresa + ", " + trenutniGrad
+        });
+
+        document.querySelectorAll("#deoKlijenti input").forEach(i => i.value = "");
+    }
+
+    function ucitajKlijenteZaGrad(grad) {
+        db.ref("klijenti/" + grad).on("value", snapshot => {
+            var spisakEl = document.getElementById("spisak");
+            spisakEl.innerHTML = "";
+            var data = snapshot.val() || {};
+            var klijenti = Object.keys(data).map(k => ({ id: k, ...data[k] }));
+
+            if (klijenti.length === 0) {
+                spisakEl.innerHTML = "<p style='color: var(--text-muted);'>Nema sačuvanih klijenata.</p>";
+                return;
+            }
+
+            klijenti.forEach(k => {
+                var mapaLink = "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(k.adresa);
+                var div = document.createElement("div");
+                div.className = "klijent";
+                div.innerHTML = `
+                    <div class="kartica-sadrzaj">
+                        <p><strong>${k.ime}</strong> ${k.firma ? '(' + k.firma + ')' : ''}</p>
+                        <p>📞 <a href="tel:${k.telefon}" class="telefon-link">${k.telefon || 'Nema broja'}</a></p>
+                        <p>📍 <a href="${mapaLink}" target="_blank" class="telefon-link">${k.adresa}</a></p>
+                    </div>
+                    <div class="kartica-akcije">
+                        <button class="btn-flower" style="width:auto; font-size:0.85rem; padding:6px 12px;" onclick='kopirajUCvece(${JSON.stringify(k)})'>🌺 U cveće</button>
+                        <button class="obrisi" onclick="obrisiKlijenta('${k.id}')">Ukloni</button>
+                    </div>
+                `;
+                spisakEl.appendChild(div);
+            });
+        });
+    }
+
+    function obrisiKlijenta(id) { db.ref("klijenti/" + trenutniGrad + "/" + id).remove(); }
+
+    // CVEĆE
+    function otvoriCvece() { prikaziDeo("deoCvece"); }
+
+    function kopirajUCvece(klijent) {
+        db.ref("porudzbine_cvece").push().set({
+            ime: klijent.ime, firma: klijent.firma || '', telefon: klijent.telefon || '', adresa: klijent.adresa || '', poruceno: false
+        });
+        alert("Dodato u cveće!");
+    }
+
+    function prikaziCveceUI(porudzbine) {
+        var spisakEl = document.getElementById("spisakCvece");
+        spisakEl.innerHTML = "";
+        if (porudzbine.length === 0) { spisakEl.innerHTML = "<p style='color: var(--text-muted);'>Nema porudžbina.</p>"; return; }
+
+        porudzbine.forEach(p => {
+            var el = document.createElement("div");
+            el.className = "kartica-cvece " + (p.poruceno ? "poruceno" : "");
+            el.innerHTML = `
+                <div class="kartica-sadrzaj">
+                    <p><strong>${p.ime}</strong> ${p.firma ? '(' + p.firma + ')' : ''}</p>
+                    <p>📞 <a href="tel:${p.telefon}" class="telefon-link">${p.telefon || 'Nema broja'}</a></p>
+                    <p>📍 ${p.adresa}</p>
+                </div>
+                <div class="kartica-akcije">
+                    <button style="width:auto; font-size:0.85rem; padding:6px 12px;" class="${p.poruceno ? 'btn-success' : ''}" onclick="promeniStatusCvece('${p.id}', ${!p.poruceno})">${p.poruceno ? '✔ Poručeno' : '📞 Pozovi'}</button>
+                    <button class="obrisi" onclick="obrisiPorudzbinuCveca('${p.id}')">Ukloni</button>
+                </div>
+            `;
+            spisakEl.appendChild(el);
+        });
+    }
+
+    function promeniStatusCvece(id, noviStatus) { db.ref("porudzbine_cvece/" + id).update({ poruceno: noviStatus }); }
+    function obrisiPorudzbinuCveca(id) { db.ref("porudzbine_cvece/" + id).remove(); }
+
+    // VOZNI PARK
+    function otvoriVozniPark() {
+        var vozilo = document.getElementById("vozni-park").value;
+        if (!vozilo) { alert("Izaberite vozilo."); return; }
+        trenutnoVozilo = vozilo;
+        prikaziDeo("deoVozniPark");
+        document.getElementById("naslovVozila").innerText = "Karton vozila: " + vozilo;
+        ucitajPodatkeVozila(vozilo);
+    }
+
+    function ucitajPodatkeVozila(v) {
+        db.ref("vozni_park/" + v.replace(/\s+/g, '_')).on("value", snapshot => {
+            var podaci = snapshot.val() || { registracija: "", servis: "", popravke: "" };
+            document.getElementById("inputRegistracija").value = podaci.registracija || "";
+            document.getElementById("inputServis").value = podaci.servis || "";
+            document.getElementById("inputPopravke").value = podaci.popravke || "";
+        });
+    }
+
+    function sacuvajPodatkeVozila() {
+        var podaci = {
+            registracija: document.getElementById("inputRegistracija").value,
+            servis: document.getElementById("inputServis").value,
+            popravke: document.getElementById("inputPopravke").value
+        };
+        db.ref("vozni_park/" + trenutnoVozilo.replace(/\s+/g, '_')).set(podaci);
+        alert("Karton sačuvan!");
+    }
+
+    // RAZVOZ / SLANJE ROBE
+    function otvoriRazvoz() { prikaziDeo("deoRazvoz"); }
+
+    function posaljiZahtevZaRobu() {
+        var radnik = document.getElementById("radnikRoba").value;
+        var spisak = document.getElementById("spisakRobe").value;
+        if (!radnik || !spisak) { alert("Unesite radnika i robu!"); return; }
+
+        var sada = Date.now();
+        db.ref("zahtevi_roba").push().set({
+            radnik: radnik,
+            spisak: spisak,
+            vreme: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}),
+            spakovano: false,
+            vremeZahteva: sada,
+            nivoNotifikacije: 0
+        });
+
+        document.getElementById("spisakRobe").value = "";
+    }
+
+    function prikaziZahteveRobeUI(zahtevi) {
+        var spisakEl = document.getElementById("spisakZahtevaRobe");
+        spisakEl.innerHTML = "";
+        if (zahtevi.length === 0) { spisakEl.innerHTML = "<p style='color: var(--text-muted);'>Nema aktivnih zahteva.</p>"; return; }
+
+        zahtevi.forEach(z => {
+            var el = document.createElement("div");
+            el.className = "kartica-roba " + (z.spakovano ? "spakovano" : "");
+            el.innerHTML = `
+                <div class="kartica-sadrzaj">
+                    <p><strong>${z.radnik}</strong> <small style="color:var(--text-muted)">(${z.vreme})</small></p>
+                    <p>${z.spisak}</p>
+                    <span class="badge ${z.spakovano ? 'badge-spakovano' : ''}">${z.spakovano ? 'SPREMNO' : 'U PRIPREMI'}</span>
+                </div>
+                <div class="kartica-akcije">
+                    ${!z.spakovano ? `<button class="btn-success" style="width:auto; font-size:0.85rem; padding:6px 12px;" onclick="oznaciSpakovano('${z.id}')">Označi kao spremno</button>` : ''}
+                    <button class="obrisi" onclick="obrisiZahtevRoba('${z.id}')">Ukloni</button>
+                </div>
+            `;
+            spisakEl.appendChild(el);
+        });
+    }
+
+    function oznaciSpakovano(id) { db.ref("zahtevi_roba/" + id).update({ spakovano: true }); }
+    function obrisiZahtevRoba(id) { db.ref("zahtevi_roba/" + id).remove(); }
+
+    // ZADACI
+    function otvoriZadatke() { prikaziDeo("deoZadaci"); }
+
+    function posaljiZadatak() {
+        var radnik = document.getElementById("izborRadnika").value;
+        var vozilo = document.getElementById("vezaVozilo").value;
+        var tekst = document.getElementById("tekstZadatka").value;
+
+        if (!tekst.trim()) { alert("Unesite tekst!"); return; }
+
+        db.ref("zadaci").push().set({
+            radnik: radnik,
+            vozilo: vozilo,
+            tekst: tekst,
+            vreme: new Date().toLocaleString(),
+            zavrsen: false,
+            vremeId: Date.now()
+        });
+
+        document.getElementById("tekstZadatka").value = "";
+    }
+
+    function prikaziZadatkeUI(zadaci) {
+        var spisak = document.getElementById("spisakZadataka");
+        spisak.innerHTML = "";
+        if (zadaci.length === 0) { spisak.innerHTML = "<p style='color: var(--text-muted);'>Nema aktivnih zadataka.</p>"; return; }
+
+        zadaci.forEach(z => {
+            var el = document.createElement("div");
+            el.className = "kartica-zadatak " + (z.zavrsen ? "zavrseno" : "");
+            el.innerHTML = `
+                <div class="kartica-sadrzaj">
+                    <p><strong>Za:</strong> ${z.radnik} | <strong>Vozilo:</strong> ${z.vozilo}</p>
+                    <p style="margin: 6px 0;">${z.tekst}</p>
+                    <small style="color:var(--text-muted)">${z.vreme}</small><br>
+                    <span class="badge ${z.zavrsen ? 'badge-zavrseno' : ''}">${z.zavrsen ? 'ZAVRŠENO' : 'U TOKU'}</span>
+                </div>
+                <div class="kartica-akcije">
+                    <button class="btn-success" style="width:auto; font-size:0.85rem; padding:6px 12px;" onclick="promeniStatusZadatka('${z.id}', ${!z.zavrsen})">${z.zavrsen ? 'Vrati u toku' : 'Završi'}</button>
+                    <button class="obrisi" onclick="obrisiZadatak('${z.id}')">Ukloni</button>
+                </div>
+            `;
+            spisak.appendChild(el);
+        });
+    }
+
+    function promeniStatusZadatka(id, noviStatus) { db.ref("zadaci/" + id).update({ zavrsen: noviStatus }); }
+    function obrisiZadatak(id) { db.ref("zadaci/" + id).remove(); }
+
+    // PODSETNICI I TAJMERI
+    function pokreniProveruNotifikacija() {
+        setInterval(function() {
+            var sada = new Date();
+            var sadaMs = sada.getTime();
+            var dan = sada.getDay(); 
+            var sat = sada.getHours();
+            var minut = sada.getMinutes();
+
+            // Podsetnik za cveće u subotu u 13:00
+            if (dan === 6 && sat === 13 && minut === 0) {
+                db.ref("porudzbine_cvece").once("value", snapshot => {
+                    var data = snapshot.val() || {};
+                    var nepozvani = Object.values(data).filter(p => !p.poruceno);
+                    if (nepozvani.length > 0) {
+                        posaljiPushSvimKorisnicima("🌺 Porudžbina cveća", "Imate nepozvane klijente!");
+                    }
+                });
+            }
+
+            // Podsetnik za registraciju vozila svakog dana u 09:00
+            if (sat === 9 && minut === 0) {
+                db.ref("vozila").once("value", snapshot => {
+                    var vozila = snapshot.val() || [];
+                    vozila.forEach(v => {
+                        db.ref("vozni_park/" + v.replace(/\s+/g, '_')).once("value", s => {
+                            var podaci = s.val();
+                            if (podaci && podaci.registracija) {
+                                var datumReg = new Date(podaci.registracija);
+                                var razlikaDana = Math.ceil((datumReg.getTime() - sadaMs) / (1000 * 3600 * 24));
+                                if (razlikaDana >= 0 && razlikaDana <= 15) {
+                                    posaljiPushSvimKorisnicima("🚗 Ističe registracija!", "Vozilu " + v + " ističe registracija za " + razlikaDana + " dana.");
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+
+            // Podsetnici za robu (1h i 6h)
+            db.ref("zahtevi_roba").once("value", snapshot => {
+                var data = snapshot.val() || {};
+                Object.keys(data).forEach(key => {
+                    var z = data[key];
+                    if (!z.spakovano) {
+                        var protekloVreme = sadaMs - (z.vremeZahteva || sadaMs);
+                        var nivo = z.nivoNotifikacije || 0;
+
+                        if (nivo === 0 && protekloVreme >= 3600000) {
+                            posaljiPushSvimKorisnicima("⏳ PODSETNIK (1h): Roba nije odvojena!", "Zahtev radnika " + z.radnik + " nije rešen već 1 sat.");
+                            db.ref("zahtevi_roba/" + key).update({ nivoNotifikacije: 1 });
+                        } else if (nivo === 1 && protekloVreme >= 21600000) {
+                            posaljiPushSvimKorisnicima("🚨 HITNO PODSETNIK (6h): Roba još uvek nije odvojena!", "Zahtev radnika " + z.radnik + " čeka 6 sati!");
+                            db.ref("zahtevi_roba/" + key).update({ nivoNotifikacije: 2 });
+                        }
+                    }
+                });
+            });
+
+        }, 30000);
+    }
+
+    // NAVIGACIJA
+    function prikaziDeo(id) {
+        document.getElementById("pocetniEkran").style.display = "none";
+        document.querySelectorAll("#glavnaAplikacija > div").forEach(d => { if(d.id !== "pocetniEkran") d.style.display = "none"; });
+        document.getElementById(id).style.display = "block";
+    }
+
+    function nazad() {
+        document.querySelectorAll("#glavnaAplikacija > div").forEach(d => d.style.display = "none");
+        document.getElementById("pocetniEkran").style.display = "block";
+    }
+</script>
